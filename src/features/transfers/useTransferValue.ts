@@ -29,11 +29,15 @@ export function useTransferValue(originBranchId: string, from: string, to: strin
     // and pulled in ones sent late the previous Chile evening. Fetch a
     // day of slack on each side in UTC, then filter precisely by each
     // transfer's actual Chile-local date.
+    // A cancelled transfer's stock never actually left the origin branch
+    // (cancel_transfer reverses the origin debit), so it shouldn't count
+    // toward "value sent to other branches" either.
     let query = supabase
       .from('transfers')
       .select('id, sent_at')
       .gte('sent_at', `${shiftDate(from, -1)}T00:00:00Z`)
       .lte('sent_at', `${shiftDate(to, 1)}T23:59:59Z`)
+      .neq('status', 'cancelado')
     if (originBranchId) query = query.eq('origin_branch_id', originBranchId)
     const { data: rawTransfers, error: transfersError } = await query
     if (transfersError) {

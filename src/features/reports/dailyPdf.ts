@@ -1,11 +1,13 @@
 import { createPdfDoc, autoTable, getLogoDataUrl, addPieChartWithLegend, BRAND_NAVY } from '@/lib/pdf'
-import { formatCLP, formatDate, formatTimeCL, todayCL } from '@/lib/format'
+import { formatCLP, formatDate, formatTimeCL, formatVariantSpec, todayCL } from '@/lib/format'
 import { supabase } from '@/lib/supabase'
 import type { ReportSale } from './useReports'
 import type { ProductProfitRow } from './useProductProfitReport'
 import type { CommissionRow } from './useCommissionReport'
+import type { TransferDetailRow } from '@/features/transfers/useTransferDetail'
 import type { Expense } from '@/features/expenses/useExpenses'
 import type { ExpenseCategory } from '@/types/database'
+import type { ProductVariant } from '@/types/models'
 
 export type DailyPdfMode = 'simple' | 'detailed'
 
@@ -23,7 +25,11 @@ export interface DailyReportData {
   grossMargin: number
   transferValue: number
   transferCount: number
+  transferDetailRows: TransferDetailRow[]
   customerNameById: Map<string, string>
+  branchNameById: Map<string, string>
+  productNameById: Map<string, string>
+  variantById: Map<string, ProductVariant>
 }
 
 const expenseLabels: Record<ExpenseCategory, string> = {
@@ -207,6 +213,40 @@ export async function generateDailyPdf(data: DailyReportData, mode: DailyPdfMode
         formatCLP(s.total),
       ]),
       columnStyles: { 3: { halign: 'right' } },
+      styles: { fontSize: 8 },
+    })
+    belowSummaryY = finalY()
+  }
+
+  // The "Traslados a otras sucursales" summary line above is only a total —
+  // this is the detail behind it: which fardo, how many, to which branch.
+  if (data.transferDetailRows.length > 0) {
+    const transfersTop = belowSummaryY + 10
+    doc.setFontSize(10)
+    doc.setTextColor(30)
+    doc.text('Detalle de traslados', 14, transfersTop - 3)
+    doc.setTextColor(0)
+    const sortedTransferRows = [...data.transferDetailRows].sort((a, b) => a.sentAt.localeCompare(b.sentAt))
+    autoTable(doc, {
+      startY: transfersTop,
+      head: [['Hora', 'Folio', 'Destino', 'Producto', 'Fardos', 'Precio', 'Total']],
+      headStyles: { fillColor: BRAND_NAVY },
+      body: sortedTransferRows.map((row) => {
+        const variant = row.variantId ? data.variantById.get(row.variantId) : undefined
+        const productLabel = variant
+          ? `${data.productNameById.get(variant.product_id) ?? '—'} — ${formatVariantSpec(variant.calidad, variant.kilo)}`
+          : '—'
+        return [
+          formatTimeCL(row.sentAt),
+          row.transferNumber ?? '—',
+          data.branchNameById.get(row.destinationBranchId) ?? '—',
+          productLabel,
+          String(row.quantity),
+          formatCLP(row.unitPrice),
+          formatCLP(row.quantity * row.unitPrice),
+        ]
+      }),
+      columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } },
       styles: { fontSize: 8 },
     })
     belowSummaryY = finalY()

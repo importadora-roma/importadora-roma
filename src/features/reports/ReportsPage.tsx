@@ -3,12 +3,13 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { Download, Package } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Input, Select } from '@/components/ui/Input'
-import { formatCLP, formatDate, todayCL } from '@/lib/format'
+import { formatCLP, formatDate, formatVariantSpec, todayCL } from '@/lib/format'
 import { createPdfDoc, autoTable, getLogoDataUrl, addPieChartWithLegend } from '@/lib/pdf'
 import { supabase } from '@/lib/supabase'
 import { useAuthStore } from '@/stores/authStore'
 import { useEffectiveBranch } from '@/hooks/useEffectiveBranch'
 import { useCustomers } from '@/features/customers/useCustomers'
+import { useProducts } from '@/features/products/useProducts'
 import { useReports } from './useReports'
 import { DailyReportButtons } from './DailyReportButtons'
 import { useProfitReport } from './useProfitReport'
@@ -16,6 +17,7 @@ import { useProductProfitReport } from './useProductProfitReport'
 import { useCommissionReport } from './useCommissionReport'
 import { useExpenses } from '@/features/expenses/useExpenses'
 import { useTransferValue } from '@/features/transfers/useTransferValue'
+import { useTransferDetail } from '@/features/transfers/useTransferDetail'
 import type { PaymentMethod, ExpenseCategory } from '@/types/database'
 
 const categoryLabels: Record<ExpenseCategory, string> = {
@@ -53,9 +55,11 @@ export function ReportsPage() {
 
   const { sales, payments, loading, error } = useReports(branchId, from, to)
   const { customers } = useCustomers()
+  const { products, variants } = useProducts()
   const { cogs, grossMargin, loading: loadingMargin } = useProfitReport(branchId, from, to)
   const { expenses, total: totalExpenses, loading: loadingExpenses } = useExpenses(branchId, from, to)
   const { total: transferValue, transferCount, loading: loadingTransfers } = useTransferValue(branchId, from, to)
+  const { rows: transferDetailRows, loading: loadingTransferDetail } = useTransferDetail(branchId, from, to)
   const { rows: productRows, loading: loadingProducts } = useProductProfitReport(branchId, from, to)
   const { rows: commissionRows } = useCommissionReport(branchId, from, to)
 
@@ -88,6 +92,16 @@ export function ReportsPage() {
   }, [sales])
 
   const customerNameById = useMemo(() => new Map(customers.map((c) => [c.id, c.name])), [customers])
+  const branchNameById = useMemo(() => new Map(branches.map((b) => [b.id, b.name])), [branches])
+  const productNameById = useMemo(() => new Map(products.map((p) => [p.id, p.name])), [products])
+  const variantById = useMemo(() => new Map(variants.map((v) => [v.id, v])), [variants])
+
+  function variantLabel(variantId: string | null): string {
+    if (!variantId) return '—'
+    const variant = variantById.get(variantId)
+    if (!variant) return '—'
+    return `${productNameById.get(variant.product_id) ?? '—'} — ${formatVariantSpec(variant.calidad, variant.kilo)}`
+  }
 
   const selectedBranch = branchId ? branches.find((b) => b.id === branchId) : null
   const branchName = selectedBranch?.name ?? 'Todas las sucursales'
@@ -163,28 +177,91 @@ export function ReportsPage() {
       columnStyles: { 1: { halign: 'right' } },
     })
 
+    // The "Traslados enviados a otras sucursales" line in the summary above
+    // is only a total — this table is the detail behind it: which fardo,
+    // how many, to which branch, instead of just a lump sum.
+    if (transferDetailRows.length > 0) {
+      const transfersTop = finalY() + 12
+      doc.setFontSize(10)
+      doc.setTextColor(30)
+      doc.text('Detalle de traslados', 14, transfersTop - 4)
+      doc.setTextColor(0)
+      const sortedTransferRows = [...transferDetailRows].sort((a, b) => a.sentAt.localeCompare(b.sentAt))
+      autoTable(doc, {
+        startY: transfersTop,
+        head: [['Fecha', 'Folio', 'Destino', 'Producto', 'Cantidad', 'Precio', 'Total']],
+        headStyles: { fillColor: [16, 29, 58] },
+        body: sortedTransferRows.map((row) => [
+          formatDate(row.sentAt),
+          row.transferNumber ?? '—',
+          branchNameById.get(row.destinationBranchId) ?? '—',
+          variantLabel(row.variantId),
+          String(row.quantity),
+          formatCLP(row.unitPrice),
+          formatCLP(row.quantity * row.unitPrice),
+        ]),
+        columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } },
+        styles: { fontSize: 7 },
+      })
+    }
+
     const noteStyles = { fontSize: 7, textColor: [130, 130, 130] as [number, number, number], fontStyle: 'italic' as const }
 
-    // Each product line's notes print as small sub-rows right under that
-    // product, grouped by the same variant/custom-name key useProductProfitReport
-    // uses to build productRows, so a note always lands under the row it belongs to.
-    const saleNumberById = new Map(sales.map((s) => [s.id, s.sale_number]))
-    const { data: itemNoteRows } = sales.length
+    // One query covers both needs below: each product line's notes (grouped
+    // by the same variant/custom-name key useProductProfitReport uses, so a
+    // note lands under the row it belongs to) and the per-sale item detail
+    // table — every fardo attributed to the actual sale/customer it belongs
+    // to, instead of only ever showing up folded into the period's totals.
+    const saleById = new Map(sales.map((s) => [s.id, s]))
+    const { data: allItemRows } = sales.length
       ? await supabase
           .from('sale_items')
-          .select('sale_id, variant_id, custom_name, notes')
+          .select('sale_id, variant_id, custom_name, quantity, sold_price, notes')
           .in('sale_id', sales.map((s) => s.id))
-          .not('notes', 'is', null)
           .eq('status', 'active')
       : { data: [] }
 
     const notesByProductKey = new Map<string, { folio: string; note: string }[]>()
-    for (const row of itemNoteRows ?? []) {
+    for (const row of allItemRows ?? []) {
       if (!row.notes) continue
       const key = (row.variant_id as string | null) ?? `custom:${row.custom_name as string | null}`
       const list = notesByProductKey.get(key) ?? []
-      list.push({ folio: saleNumberById.get(row.sale_id as string) ?? '—', note: row.notes as string })
+      list.push({ folio: saleById.get(row.sale_id as string)?.sale_number ?? '—', note: row.notes as string })
       notesByProductKey.set(key, list)
+    }
+
+    if (allItemRows && allItemRows.length > 0) {
+      const detailTop = finalY() + 12
+      doc.setFontSize(10)
+      doc.setTextColor(30)
+      doc.text('Detalle de ventas', 14, detailTop - 4)
+      doc.setTextColor(0)
+      const sortedItemRows = [...allItemRows].sort((a, b) => {
+        const saleA = saleById.get(a.sale_id as string)
+        const saleB = saleById.get(b.sale_id as string)
+        return (saleA?.created_at ?? '').localeCompare(saleB?.created_at ?? '')
+      })
+      autoTable(doc, {
+        startY: detailTop,
+        head: [['Folio', 'Fecha', 'Cliente', 'Producto', 'Calidad', 'Fardos', 'Precio']],
+        headStyles: { fillColor: [16, 29, 58] },
+        body: sortedItemRows.map((row) => {
+          const sale = saleById.get(row.sale_id as string)
+          const variantId = row.variant_id as string | null
+          const variant = variantId ? variantById.get(variantId) : undefined
+          return [
+            sale?.sale_number ?? '—',
+            sale ? formatDate(`${sale.sale_date}T00:00:00`) : '—',
+            sale?.customer_id ? customerNameById.get(sale.customer_id) ?? '—' : '—',
+            (row.custom_name as string | null) ?? (variant ? productNameById.get(variant.product_id) ?? '—' : '—'),
+            variant ? formatVariantSpec(variant.calidad, variant.kilo) : '—',
+            String(row.quantity),
+            formatCLP(Number(row.sold_price)),
+          ]
+        }),
+        columnStyles: { 5: { halign: 'right' }, 6: { halign: 'right' } },
+        styles: { fontSize: 7 },
+      })
     }
 
     const productsTableTop = finalY() + 12
@@ -360,6 +437,48 @@ export function ReportsPage() {
             : `${transferCount} traslado${transferCount === 1 ? '' : 's'} ${transferCount === 1 ? 'enviado' : 'enviados'} — no cuenta como venta`}
         </p>
       </div>
+
+      {transferDetailRows.length > 0 && (
+        <div className="mt-6 overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-sm">
+          <p className="px-4 pt-4 text-sm font-medium text-slate-700">Detalle de traslados</p>
+          <table className="mt-2 w-full text-left text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+              <tr>
+                <th className="px-4 py-2">Fecha</th>
+                <th className="px-4 py-2">Folio</th>
+                <th className="px-4 py-2">Destino</th>
+                <th className="px-4 py-2">Producto</th>
+                <th className="px-4 py-2 text-right">Fardos</th>
+                <th className="px-4 py-2 text-right">Precio</th>
+                <th className="px-4 py-2 text-right">Total</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {loadingTransferDetail ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-4 text-center text-slate-400">
+                    Cargando...
+                  </td>
+                </tr>
+              ) : (
+                [...transferDetailRows]
+                  .sort((a, b) => a.sentAt.localeCompare(b.sentAt))
+                  .map((row, i) => (
+                    <tr key={`${row.transferId}-${i}`}>
+                      <td className="px-4 py-2 text-slate-500">{formatDate(row.sentAt)}</td>
+                      <td className="px-4 py-2 text-slate-500">{row.transferNumber ?? '—'}</td>
+                      <td className="px-4 py-2 text-slate-600">{branchNameById.get(row.destinationBranchId) ?? '—'}</td>
+                      <td className="px-4 py-2 text-slate-900">{variantLabel(row.variantId)}</td>
+                      <td className="px-4 py-2 text-right">{row.quantity}</td>
+                      <td className="px-4 py-2 text-right">{formatCLP(row.unitPrice)}</td>
+                      <td className="px-4 py-2 text-right font-medium">{formatCLP(row.quantity * row.unitPrice)}</td>
+                    </tr>
+                  ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="mt-6 overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-sm">
         <p className="px-4 pt-4 text-sm font-medium text-slate-700">Gastos por categoría</p>
