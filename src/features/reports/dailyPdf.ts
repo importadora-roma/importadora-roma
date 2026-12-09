@@ -208,28 +208,30 @@ export async function generateDailyPdf(data: DailyReportData, mode: DailyPdfMode
   if (data.sales.length > 0) {
     const salesByTime = [...data.sales].sort((a, b) => a.created_at.localeCompare(b.created_at))
     const itemsBySale = await fetchSaleItemsDetail(data)
+    // A thin rule above each sale's first row (skipped for the very first
+    // sale, right under the header already) so one sale's block reads as
+    // visually distinct from the next instead of blurring together.
+    const saleDividerStyles = { lineWidth: { top: 0.3 }, lineColor: [203, 213, 225] as [number, number, number] }
     autoTable(doc, {
       startY: belowSummaryY + 10,
       head: [['Hora', 'Folio', 'Cliente', 'Total', 'Producto', 'Fardos', 'Nota']],
       headStyles: { fillColor: BRAND_NAVY },
-      body: salesByTime.flatMap((s) => {
+      body: salesByTime.flatMap((s, saleIdx) => {
         const items = itemsBySale.get(s.id) ?? []
         const hora = formatTimeCL(s.created_at)
         const folio = s.sale_number ?? '—'
         const cliente = s.customer_id ? data.customerNameById.get(s.customer_id) ?? '—' : '—'
         const total = formatCLP(s.total)
+        const withDivider = (cells: string[]) =>
+          saleIdx === 0 ? cells : cells.map((content) => ({ content, styles: saleDividerStyles }))
         const itemRows =
           items.length > 0
-            ? items.map((item, idx) => [
-                idx === 0 ? hora : '',
-                idx === 0 ? folio : '',
-                idx === 0 ? cliente : '',
-                idx === 0 ? total : '',
-                item.label,
-                String(item.quantity),
-                item.note ?? '',
-              ])
-            : [[hora, folio, cliente, total, '—', '—', '']]
+            ? items.map((item, idx) =>
+                idx === 0
+                  ? withDivider([hora, folio, cliente, total, item.label, String(item.quantity), item.note ?? ''])
+                  : ['', '', '', '', item.label, String(item.quantity), item.note ?? '']
+              )
+            : [withDivider([hora, folio, cliente, total, '—', '—', ''])]
         const generalNoteRow = s.notes?.trim()
           ? [[{ content: `Nota general: ${s.notes}`, colSpan: 7, styles: noteStyles }]]
           : []
