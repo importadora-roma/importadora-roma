@@ -22,7 +22,7 @@ import { ExchangeModal, ReturnModal } from '@/features/sales/SalesHistoryPage'
 import { useTransfers, type Transfer, type TransferItem } from '@/features/transfers/useTransfers'
 import { generateTransferPdf } from '@/features/transfers/transferPdf'
 import { generateFurgonStockReportPdf } from './furgonStockPdf'
-import { generateFurgonLoadsReportPdf, type FurgonLoadEntry } from './furgonLoadsPdf'
+import { generateFurgonLoadsReportPdf } from './furgonLoadsPdf'
 import type { SalePaymentMethod } from '@/types/database'
 
 const DRIVER_NAME_KEY = 'furgon_driver_name'
@@ -684,65 +684,115 @@ export function FurgonPage() {
     return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
   }
 
-  async function handlePrintLoadsReport() {
-    if (!furgonBranchId) return
-    setReportError(null)
-    setReportLoading(true)
-    // sent_at is a UTC instant, reportFrom/reportTo are Chile-local calendar
-    // dates — same buffered-fetch-then-filter approach as useTransferValue,
-    // to avoid the day-boundary bug that approach was built to fix.
-    const { data: rawTransfers, error: transfersError } = await supabase
+  // Fetches transfers touching the furgón on one side (load or unload) in
+  // the chosen period, with the same buffered-fetch-then-filter approach as
+  // useTransferValue: sent_at is a UTC instant, reportFrom/reportTo are
+  // Chile-local calendar dates.
+  async function fetchFurgonTransfersInRange(
+    direction: 'load' | 'unload'
+  ): Promise<{ transfers: Transfer[]; error: string | null }> {
+    let query = supabase
       .from('transfers')
       .select('*')
-      .eq('destination_branch_id', furgonBranchId)
-      // A cancelled load didn't actually put anything on the van — excluding
-      // it keeps the report matching what's really there, not what was
-      // later undone (e.g. via "Anular traslado").
+      // A cancelled transfer didn't actually move anything — excluding it
+      // keeps the report matching what's really there, not what was later
+      // undone (e.g. via "Anular traslado").
       .neq('status', 'cancelado')
       .gte('sent_at', `${shiftDate(reportFrom, -1)}T00:00:00Z`)
       .lte('sent_at', `${shiftDate(reportTo, 1)}T23:59:59Z`)
       .order('sent_at', { ascending: true })
-    if (transfersError) {
-      setReportError(transfersError.message)
-      setReportLoading(false)
-      return
-    }
-    const transfers = ((rawTransfers ?? []) as unknown as Transfer[]).filter((t) => {
+    query = direction === 'load' ? query.eq('destination_branch_id', furgonBranchId) : query.eq('origin_branch_id', furgonBranchId)
+    const { data, error } = await query
+    if (error) return { transfers: [], error: error.message }
+    const transfers = ((data ?? []) as unknown as Transfer[]).filter((t) => {
       const d = dateCL(t.sent_at)
       return d >= reportFrom && d <= reportTo
     })
+    return { transfers, error: null }
+  }
+
+  async function fetchTransferItemsByTransfer(transferIds: string[]): Promise<{ map: Map<string, TransferItem[]>; error: string | null }> {
+    const map = new Map<string, TransferItem[]>()
+    if (transferIds.length === 0) return { map, error: null }
+    const { data, error } = await supabase.from('transfer_items').select('*').in('transfer_id', transferIds)
+    if (error) return { map, error: error.message }
+    for (const item of (data ?? []) as unknown as TransferItem[]) {
+      const list = map.get(item.transfer_id) ?? []
+      list.push(item)
+      map.set(item.transfer_id, list)
+    }
+    return { map, error: null }
+  }
+
+  async function handlePrintLoadsReport() {
+    if (!furgonBranchId) return
+    setReportError(null)
+    setReportLoading(true)
 
     const variantLabelById = new Map(
       variants.map((v) => [v.id, `${productNameById.get(v.product_id) ?? '—'} — ${v.calidad}${v.kilo ? ` ${formatKilo(v.kilo)}` : ''}`])
     )
 
-    if (transfers.length === 0) {
-      await generateFurgonLoadsReportPdf([], { from: reportFrom, to: reportTo, variantLabel: (id) => variantLabelById.get(id) ?? '—' })
+    const [loadsResult, unloadsResult] = await Promise.all([
+      fetchFurgonTransfersInRange('load'),
+      fetchFurgonTransfersInRange('unload'),
+    ])
+    if (loadsResult.error || unloadsResult.error) {
+      setReportError(loadsResult.error ?? unloadsResult.error)
       setReportLoading(false)
       return
     }
 
-    const transferIds = transfers.map((t) => t.id)
-    const { data: itemRows, error: itemsError } = await supabase.from('transfer_items').select('*').in('transfer_id', transferIds)
-    if (itemsError) {
-      setReportError(itemsError.message)
+    const [loadItemsResult, unloadItemsResult] = await Promise.all([
+      fetchTransferItemsByTransfer(loadsResult.transfers.map((t) => t.id)),
+      fetchTransferItemsByTransfer(unloadsResult.transfers.map((t) => t.id)),
+    ])
+    if (loadItemsResult.error || unloadItemsResult.error) {
+      setReportError(loadItemsResult.error ?? unloadItemsResult.error)
       setReportLoading(false)
       return
     }
-    const itemsByTransfer = new Map<string, TransferItem[]>()
-    for (const item of (itemRows ?? []) as unknown as TransferItem[]) {
-      const list = itemsByTransfer.get(item.transfer_id) ?? []
-      list.push(item)
-      itemsByTransfer.set(item.transfer_id, list)
+
+    // Terreno sales made from the van in the same period — without these,
+    // every fardo sold still read as "on the van" in this report, and a
+    // second load on top of that made the gap even wider.
+    const { data: salesRows, error: salesError } = await supabase
+      .from('sales')
+      .select('id')
+      .eq('branch_id', furgonBranchId)
+      .eq('status', 'completed')
+      .gte('sale_date', reportFrom)
+      .lte('sale_date', reportTo)
+    if (salesError) {
+      setReportError(salesError.message)
+      setReportLoading(false)
+      return
     }
-    const loads: FurgonLoadEntry[] = transfers.map((t) => ({
-      items: itemsByTransfer.get(t.id) ?? [],
-    }))
-    await generateFurgonLoadsReportPdf(loads, {
-      from: reportFrom,
-      to: reportTo,
-      variantLabel: (variantId) => variantLabelById.get(variantId) ?? '—',
-    })
+    const saleIds = (salesRows ?? []).map((s) => s.id as string)
+    const { data: saleItemRows, error: saleItemsError } =
+      saleIds.length > 0
+        ? await supabase.from('sale_items').select('sale_id, variant_id, quantity').in('sale_id', saleIds).eq('status', 'active')
+        : { data: [], error: null }
+    if (saleItemsError) {
+      setReportError(saleItemsError.message)
+      setReportLoading(false)
+      return
+    }
+    const saleItemsBySale = new Map<string, { variant_id: string | null; quantity: number }[]>()
+    for (const row of saleItemRows ?? []) {
+      const list = saleItemsBySale.get(row.sale_id as string) ?? []
+      list.push({ variant_id: row.variant_id as string | null, quantity: Number(row.quantity) })
+      saleItemsBySale.set(row.sale_id as string, list)
+    }
+
+    await generateFurgonLoadsReportPdf(
+      {
+        loads: loadsResult.transfers.map((t) => ({ items: loadItemsResult.map.get(t.id) ?? [] })),
+        unloads: unloadsResult.transfers.map((t) => ({ items: unloadItemsResult.map.get(t.id) ?? [] })),
+        sales: saleIds.map((id) => ({ items: saleItemsBySale.get(id) ?? [] })),
+      },
+      { from: reportFrom, to: reportTo, variantLabel: (variantId) => variantLabelById.get(variantId) ?? '—' }
+    )
     setReportLoading(false)
   }
 
@@ -1017,8 +1067,11 @@ export function FurgonPage() {
       </Card>
 
       <Card className="mt-4 p-4">
-        <p className="text-sm font-medium text-slate-700">Reporte de cargas al furgón</p>
-        <p className="mt-0.5 text-xs text-slate-400">Descarga un PDF con todo lo cargado al furgón en el período elegido.</p>
+        <p className="text-sm font-medium text-slate-700">Reporte de movimientos del furgón</p>
+        <p className="mt-0.5 text-xs text-slate-400">
+          Descarga un PDF con lo cargado, vendido y descargado del furgón en el período elegido, con el neto resultante.
+          Para el stock real en este momento, usa la tabla "Fardos a bordo" arriba.
+        </p>
         <div className="mt-3 flex flex-wrap items-end gap-3">
           <Input label="Desde" type="date" value={reportFrom} onChange={(e) => setReportFrom(e.target.value)} className="max-w-[10rem]" />
           <Input label="Hasta" type="date" value={reportTo} onChange={(e) => setReportTo(e.target.value)} className="max-w-[10rem]" />

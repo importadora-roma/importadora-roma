@@ -1,54 +1,91 @@
 import { createPdfDoc, autoTable, getLogoDataUrl } from '@/lib/pdf'
-import { formatCLP, formatDate } from '@/lib/format'
+import { formatDate } from '@/lib/format'
 import type { TransferItem } from '@/features/transfers/useTransfers'
 
 export interface FurgonLoadEntry {
   items: TransferItem[]
 }
 
-// Simple consolidated summary of everything loaded onto the van in a date
-// range — one row per product, quantity and value summed across every guía
-// in the period. No per-guía breakdown: that repeated the same totals a
-// second time further down the page, which read as if the quantities were
-// double what was actually loaded.
+export interface FurgonSaleEntry {
+  items: { variant_id: string | null; quantity: number }[]
+}
+
+export interface FurgonUnloadEntry {
+  items: TransferItem[]
+}
+
+// Reconciles everything that moved the van's stock in the period — loaded
+// in, sold off, unloaded back — instead of only ever showing gross loads.
+// A "cargas" report that counted every load but never subtracted a sale
+// made the van look like it was carrying far more than it actually had
+// any time fardos were loaded, some sold, then more loaded again in the
+// same period: the quantity only ever went up.
 export async function generateFurgonLoadsReportPdf(
-  loads: FurgonLoadEntry[],
+  data: { loads: FurgonLoadEntry[]; sales: FurgonSaleEntry[]; unloads: FurgonUnloadEntry[] },
   context: { from: string; to: string; variantLabel: (variantId: string) => string }
 ) {
   const logoDataUrl = await getLogoDataUrl()
   const { doc, contentY } = createPdfDoc(
-    'Reporte de cargas al furgón',
-    `${formatDate(`${context.from}T00:00:00`)} – ${formatDate(`${context.to}T00:00:00`)} · ${loads.length} guía${loads.length === 1 ? '' : 's'}`,
+    'Reporte de movimientos del furgón',
+    `${formatDate(`${context.from}T00:00:00`)} – ${formatDate(`${context.to}T00:00:00`)} · ${data.loads.length} carga${data.loads.length === 1 ? '' : 's'}`,
     { logoDataUrl }
   )
 
-  if (loads.length === 0) {
+  if (data.loads.length === 0 && data.sales.length === 0 && data.unloads.length === 0) {
     doc.setFontSize(10)
     doc.setTextColor(120)
-    doc.text('No hubo cargas al furgón en este período.', 14, contentY)
-    doc.save(`cargas-furgon-${context.from}-a-${context.to}.pdf`)
+    doc.text('No hubo movimientos del furgón en este período.', 14, contentY)
+    doc.save(`movimientos-furgon-${context.from}-a-${context.to}.pdf`)
     return
   }
 
-  const summaryByVariant = new Map<string, { label: string; quantity: number; value: number }>()
-  for (const load of loads) {
-    for (const item of load.items) {
-      const entry = summaryByVariant.get(item.variant_id) ?? { label: context.variantLabel(item.variant_id), quantity: 0, value: 0 }
-      entry.quantity += item.quantity
-      entry.value += (item.unit_price ?? 0) * item.quantity
-      summaryByVariant.set(item.variant_id, entry)
-    }
+  interface Row {
+    label: string
+    loaded: number
+    sold: number
+    unloaded: number
   }
-  const summaryRows = Array.from(summaryByVariant.values()).sort((a, b) => b.quantity - a.quantity)
-  const grandTotal = summaryRows.reduce((s, r) => s + r.value, 0)
-  const grandQuantity = summaryRows.reduce((s, r) => s + r.quantity, 0)
+  const byVariant = new Map<string, Row>()
+  function rowFor(variantId: string | null): Row {
+    const key = variantId ?? 'sin-variante'
+    const entry = byVariant.get(key) ?? { label: variantId ? context.variantLabel(variantId) : 'Producto libre', loaded: 0, sold: 0, unloaded: 0 }
+    byVariant.set(key, entry)
+    return entry
+  }
+
+  for (const load of data.loads) {
+    for (const item of load.items) rowFor(item.variant_id).loaded += item.quantity
+  }
+  for (const sale of data.sales) {
+    for (const item of sale.items) rowFor(item.variant_id).sold += item.quantity
+  }
+  for (const unload of data.unloads) {
+    for (const item of unload.items) rowFor(item.variant_id).unloaded += item.quantity
+  }
+
+  const rows = Array.from(byVariant.values()).sort((a, b) => b.loaded - a.loaded)
+  const totals = rows.reduce(
+    (acc, r) => ({ loaded: acc.loaded + r.loaded, sold: acc.sold + r.sold, unloaded: acc.unloaded + r.unloaded }),
+    { loaded: 0, sold: 0, unloaded: 0 }
+  )
 
   autoTable(doc, {
     startY: contentY,
-    head: [['Producto', 'Cantidad', 'Valor total']],
-    body: summaryRows.map((r) => [r.label, String(r.quantity), formatCLP(r.value)]),
-    foot: [['Total', String(grandQuantity), formatCLP(grandTotal)]],
+    head: [['Producto', 'Cargado', 'Vendido', 'Descargado', 'Neto del período']],
+    body: rows.map((r) => [r.label, String(r.loaded), String(r.sold), String(r.unloaded), String(r.loaded - r.sold - r.unloaded)]),
+    foot: [['Total', String(totals.loaded), String(totals.sold), String(totals.unloaded), String(totals.loaded - totals.sold - totals.unloaded)]],
+    columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' } },
   })
 
-  doc.save(`cargas-furgon-${context.from}-a-${context.to}.pdf`)
+  const noteY = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8
+  doc.setFontSize(8)
+  doc.setTextColor(130)
+  doc.text(
+    '"Neto del período" es el cambio durante este rango de fechas, no el stock actual del furgón — un fardo cargado\nantes del período elegido no aparece como "Cargado" aquí aunque siga en el furgón. Para el stock real en este\nmomento, usa la tabla "Fardos a bordo del furgón" en pantalla o su botón "Imprimir".',
+    14,
+    noteY
+  )
+  doc.setTextColor(0)
+
+  doc.save(`movimientos-furgon-${context.from}-a-${context.to}.pdf`)
 }
