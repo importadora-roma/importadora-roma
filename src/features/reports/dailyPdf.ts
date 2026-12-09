@@ -198,30 +198,103 @@ export async function generateDailyPdf(data: DailyReportData, mode: DailyPdfMode
     belowSummaryY = Math.max(paymentY, expenseY) - 10
   }
 
-  // One row per sale with its real clock time, so a shift can be reconciled
-  // against when each transaction actually happened — not just the day total.
+  // Every sale of the day, in the order it actually happened, each with its
+  // own items (product, quantity, per-item note) and general note right
+  // underneath it — one coherent block per customer instead of the old
+  // folio-only summary row, with details scattered into separate tables
+  // elsewhere in the PDF. Works the same for a sale entered retroactively
+  // for a past day: it's keyed off sale_date like any other, so generating
+  // this report for that day picks it up exactly the same way.
   if (data.sales.length > 0) {
     const salesByTime = [...data.sales].sort((a, b) => a.created_at.localeCompare(b.created_at))
+    const itemsBySale = await fetchSaleItemsDetail(data)
     autoTable(doc, {
       startY: belowSummaryY + 10,
-      head: [['Hora', 'Folio', 'Cliente', 'Total']],
+      head: [['Hora', 'Folio', 'Cliente', 'Total', 'Producto', 'Fardos', 'Nota']],
       headStyles: { fillColor: BRAND_NAVY },
-      body: salesByTime.map((s) => [
-        formatTimeCL(s.created_at),
-        s.sale_number ?? '—',
-        s.customer_id ? data.customerNameById.get(s.customer_id) ?? '—' : '—',
-        formatCLP(s.total),
-      ]),
-      columnStyles: { 3: { halign: 'right' } },
+      body: salesByTime.flatMap((s) => {
+        const items = itemsBySale.get(s.id) ?? []
+        const hora = formatTimeCL(s.created_at)
+        const folio = s.sale_number ?? '—'
+        const cliente = s.customer_id ? data.customerNameById.get(s.customer_id) ?? '—' : '—'
+        const total = formatCLP(s.total)
+        const itemRows =
+          items.length > 0
+            ? items.map((item, idx) => [
+                idx === 0 ? hora : '',
+                idx === 0 ? folio : '',
+                idx === 0 ? cliente : '',
+                idx === 0 ? total : '',
+                item.label,
+                String(item.quantity),
+                item.note ?? '',
+              ])
+            : [[hora, folio, cliente, total, '—', '—', '']]
+        const generalNoteRow = s.notes?.trim()
+          ? [[{ content: `Nota general: ${s.notes}`, colSpan: 7, styles: noteStyles }]]
+          : []
+        return [...itemRows, ...generalNoteRow]
+      }),
+      columnStyles: { 3: { halign: 'right' }, 5: { halign: 'right' } },
       styles: { fontSize: 8 },
     })
     belowSummaryY = finalY()
   }
 
-  // The "Traslados a otras sucursales" summary line above is only a total —
-  // this is the detail behind it: which fardo, how many, to which branch.
+  // Product table: the simple report leaves out everything about cost.
+  // Item-level notes already printed under their sale above, so this stays
+  // a pure aggregate — no per-product note sub-rows duplicating them.
+  doc.setFontSize(10)
+  doc.setTextColor(30)
+  const productsTop = belowSummaryY + 10
+  doc.text('Ventas por producto', 14, productsTop - 3)
+  doc.setTextColor(0)
+  autoTable(doc, {
+    startY: productsTop,
+    head: [detailed ? ['Producto', 'Calidad', 'Fardos', 'Ingresos', 'Costo', 'Margen', 'Margen %'] : ['Producto', 'Calidad', 'Fardos', 'Ingresos']],
+    headStyles: { fillColor: BRAND_NAVY },
+    body: data.productRows.map((r) => {
+      const label = `${r.calidad}${r.kilo ? ` ${r.kilo}kg` : ''}`
+      return detailed
+        ? [r.productName, label, String(r.quantity), formatCLP(r.revenue), formatCLP(r.cost), formatCLP(r.margin), `${r.marginPct.toFixed(1)}%`]
+        : [r.productName, label, String(r.quantity), formatCLP(r.revenue)]
+    }),
+    columnStyles: detailed
+      ? { 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } }
+      : { 2: { halign: 'right' }, 3: { halign: 'right' } },
+    styles: { fontSize: 8 },
+  })
+
+  if (data.expenses.length > 0) {
+    autoTable(doc, {
+      startY: finalY() + 10,
+      head: [['Gasto', 'Categoría', 'Monto']],
+      headStyles: { fillColor: BRAND_NAVY },
+      body: data.expenses.flatMap((e) => {
+        const main = [e.description, expenseLabels[e.category], formatCLP(e.amount)]
+        return e.notes?.trim() ? [main, [{ content: `Nota: ${e.notes}`, colSpan: 3, styles: noteStyles }]] : [main]
+      }),
+      columnStyles: { 2: { halign: 'right' } },
+      styles: { fontSize: 8 },
+    })
+  }
+
+  if (detailed && data.commissionRows.length > 0) {
+    autoTable(doc, {
+      startY: finalY() + 10,
+      head: [['Vendedor', 'Ventas', 'Ingresos', '% Comisión', 'Comisión']],
+      headStyles: { fillColor: BRAND_NAVY },
+      body: data.commissionRows.map((r) => [r.userName, String(r.salesCount), formatCLP(r.revenue), `${r.commissionPct}%`, formatCLP(r.commission)]),
+      columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' } },
+      styles: { fontSize: 8 },
+    })
+  }
+
+  // Traslados last: stock sent to other branches isn't a sale of the day,
+  // so it reads as a closing note, not competing with the day's sales for
+  // the top of the report.
   if (data.transferDetailRows.length > 0) {
-    const transfersTop = belowSummaryY + 10
+    const transfersTop = finalY() + 12
     doc.setFontSize(10)
     doc.setTextColor(30)
     doc.text('Detalle de traslados', 14, transfersTop - 3)
@@ -249,95 +322,32 @@ export async function generateDailyPdf(data: DailyReportData, mode: DailyPdfMode
       columnStyles: { 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } },
       styles: { fontSize: 8 },
     })
-    belowSummaryY = finalY()
-  }
-
-  // Product table: the simple report leaves out everything about cost.
-  const noteRows = await fetchItemNotes(data)
-  doc.setFontSize(10)
-  doc.setTextColor(30)
-  const productsTop = belowSummaryY + 10
-  doc.text('Ventas por producto', 14, productsTop - 3)
-  doc.setTextColor(0)
-  autoTable(doc, {
-    startY: productsTop,
-    head: [detailed ? ['Producto', 'Calidad', 'Fardos', 'Ingresos', 'Costo', 'Margen', 'Margen %'] : ['Producto', 'Calidad', 'Fardos', 'Ingresos']],
-    headStyles: { fillColor: BRAND_NAVY },
-    body: data.productRows.flatMap((r) => {
-      const label = `${r.calidad}${r.kilo ? ` ${r.kilo}kg` : ''}`
-      const main = detailed
-        ? [r.productName, label, String(r.quantity), formatCLP(r.revenue), formatCLP(r.cost), formatCLP(r.margin), `${r.marginPct.toFixed(1)}%`]
-        : [r.productName, label, String(r.quantity), formatCLP(r.revenue)]
-      const notes = noteRows.get(r.variantId) ?? []
-      return [
-        main,
-        ...notes.map((n) => [{ content: `Nota (venta ${n.folio}): ${n.note}`, colSpan: main.length, styles: noteStyles }]),
-      ]
-    }),
-    columnStyles: detailed
-      ? { 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' } }
-      : { 2: { halign: 'right' }, 3: { halign: 'right' } },
-    styles: { fontSize: 8 },
-  })
-
-  if (data.expenses.length > 0) {
-    autoTable(doc, {
-      startY: finalY() + 10,
-      head: [['Gasto', 'Categoría', 'Monto']],
-      headStyles: { fillColor: BRAND_NAVY },
-      body: data.expenses.map((e) => [e.description, expenseLabels[e.category], formatCLP(e.amount)]),
-      columnStyles: { 2: { halign: 'right' } },
-      styles: { fontSize: 8 },
-    })
-  }
-
-  if (detailed && data.commissionRows.length > 0) {
-    autoTable(doc, {
-      startY: finalY() + 10,
-      head: [['Vendedor', 'Ventas', 'Ingresos', '% Comisión', 'Comisión']],
-      headStyles: { fillColor: BRAND_NAVY },
-      body: data.commissionRows.map((r) => [r.userName, String(r.salesCount), formatCLP(r.revenue), `${r.commissionPct}%`, formatCLP(r.commission)]),
-      columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' } },
-      styles: { fontSize: 8 },
-    })
-  }
-
-  const withGeneralNote = data.sales.filter((s) => s.notes?.trim())
-  if (withGeneralNote.length > 0) {
-    autoTable(doc, {
-      startY: finalY() + 10,
-      head: [['Folio', 'Cliente', 'Total']],
-      headStyles: { fillColor: BRAND_NAVY },
-      body: withGeneralNote.flatMap((s) => [
-        [s.sale_number ?? '—', s.customer_id ? data.customerNameById.get(s.customer_id) ?? '—' : '—', formatCLP(s.total)],
-        [{ content: `Nota: ${s.notes}`, colSpan: 3, styles: noteStyles }],
-      ]),
-      columnStyles: { 2: { halign: 'right' } },
-      styles: { fontSize: 8 },
-    })
   }
 
   doc.save(`reporte-diario${detailed ? '-detallado' : ''}-${data.day}.pdf`)
 }
 
-// Per-product-line notes, keyed the same way useProductProfitReport keys its
-// rows so each note lands under the product row it belongs to.
-async function fetchItemNotes(data: DailyReportData): Promise<Map<string, { folio: string; note: string }[]>> {
-  const result = new Map<string, { folio: string; note: string }[]>()
+// Every active item line of the day's sales, resolved to a display label and
+// grouped by sale — the raw material for the per-sale breakdown above.
+async function fetchSaleItemsDetail(
+  data: DailyReportData
+): Promise<Map<string, { label: string; quantity: number; note: string | null }[]>> {
+  const result = new Map<string, { label: string; quantity: number; note: string | null }[]>()
   if (data.sales.length === 0) return result
-  const folioById = new Map(data.sales.map((s) => [s.id, s.sale_number ?? '—']))
   const { data: rows } = await supabase
     .from('sale_items')
-    .select('sale_id, variant_id, custom_name, notes')
+    .select('sale_id, variant_id, custom_name, quantity, notes')
     .in('sale_id', data.sales.map((s) => s.id))
-    .not('notes', 'is', null)
     .eq('status', 'active')
   for (const row of rows ?? []) {
-    if (!row.notes) continue
-    const key = (row.variant_id as string | null) ?? `custom:${row.custom_name as string | null}`
-    const list = result.get(key) ?? []
-    list.push({ folio: folioById.get(row.sale_id as string) ?? '—', note: row.notes as string })
-    result.set(key, list)
+    const variantId = row.variant_id as string | null
+    const variant = variantId ? data.variantById.get(variantId) : undefined
+    const label = variant
+      ? `${data.productNameById.get(variant.product_id) ?? '—'} — ${formatVariantSpec(variant.calidad, variant.kilo)}`
+      : ((row.custom_name as string | null) ?? '—')
+    const list = result.get(row.sale_id as string) ?? []
+    list.push({ label, quantity: Number(row.quantity), note: (row.notes as string | null) ?? null })
+    result.set(row.sale_id as string, list)
   }
   return result
 }
